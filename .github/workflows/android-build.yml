@@ -1,32 +1,105 @@
-name: Android CI
+name: Android Release
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  debug-build:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
+
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug --stacktrace
+
       - uses: actions/upload-artifact@v4
         with:
           name: FactorYar-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Restore and validate keystore
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          keytool -list -keystore release.keystore -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Build signed release APK
+        run: gradle --no-daemon :app:assembleRelease --stacktrace
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Verify and package release
+        run: |
+          set -euo pipefail
+          sdkmanager "build-tools;35.0.0"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          mapfile -t APKS < <(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk')
+          test "${#APKS[@]}" -eq 1
+          "$BT/apksigner" verify --verbose --print-certs "${APKS[0]}" > signature.txt
+          "$BT/aapt" dump badging "${APKS[0]}" > badging.txt
+          mkdir -p dist
+          python3 - <<'PY'
+          import os, re, pathlib, shutil
+          line = pathlib.Path('badging.txt').read_text().splitlines()[0]
+          attrs = dict(re.findall(r"(\w+)='([^']*)'", line))
+          version = attrs['versionName']
+          code = attrs['versionCode']
+          repo = os.environ['GITHUB_REPOSITORY'].split('/')[1]
+          safe = re.sub(r'[^a-zA-Z0-9._-]', '_', version)
+          src = next(pathlib.Path('app/build/outputs/apk/release').glob('*.apk'))
+          dst = pathlib.Path('dist') / f'{repo}-v{safe}-{code}-release.apk'
+          shutil.copy2(src, dst)
+          pathlib.Path('dist/release-notes.md').write_text(
+              f'{repo}\n\nVersion: {version}\nVersion code: {code}\n'
+              f'Application ID: {attrs["name"]}\nCommit: {os.environ["GITHUB_SHA"]}\n\n'
+              'Signed release APK verified with apksigner.\n'
+          )
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'RELEASE_TAG=v{safe}-build-{os.environ["GITHUB_RUN_NUMBER"]}\n')
+          PY
+          cp signature.txt dist/signature.txt
+          sha256sum dist/*.apk > dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FactorYar-signed-release
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/*.apk dist/signature.txt dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes-file dist/release-notes.md
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f release.keystore
