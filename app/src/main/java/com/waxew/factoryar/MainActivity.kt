@@ -9,6 +9,7 @@ import android.webkit.WebViewClient
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private val startUrl = "https://waxew.github.io/App-Collection/?project=App-FactorYar"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -27,7 +28,7 @@ class MainActivity : Activity() {
         setContentView(webView)
 
         if (savedInstanceState == null) {
-            webView.loadUrl("https://waxew.github.io/App-Collection/?project=App-FactorYar")
+            webView.loadUrl(startUrl)
         } else {
             webView.restoreState(savedInstanceState)
         }
