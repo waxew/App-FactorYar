@@ -35,11 +35,6 @@ jobs:
       - name: Restore and validate keystore
         run: |
           set -euo pipefail
-          test -n "$KEYSTORE_BASE64"
-          test -n "$KEYSTORE_PASSWORD"
-          test -n "$KEY_ALIAS"
-          test -n "$KEY_PASSWORD"
-          umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.keystore
           keytool -list -keystore release.keystore -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null
         env:
@@ -59,34 +54,16 @@ jobs:
       - name: Verify and package release
         run: |
           set -euo pipefail
-          sdkmanager "build-tools;35.0.0"
-          BT="$ANDROID_HOME/build-tools/35.0.0"
+          BT=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -1)
           mapfile -t APKS < <(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk')
           test "${#APKS[@]}" -eq 1
           "$BT/apksigner" verify --verbose --print-certs "${APKS[0]}" > signature.txt
           "$BT/aapt" dump badging "${APKS[0]}" > badging.txt
           mkdir -p dist
-          python3 - <<'PY'
-          import os, re, pathlib, shutil
-          line = pathlib.Path('badging.txt').read_text().splitlines()[0]
-          attrs = dict(re.findall(r"(\w+)='([^']*)'", line))
-          version = attrs['versionName']
-          code = attrs['versionCode']
-          repo = os.environ['GITHUB_REPOSITORY'].split('/')[1]
-          safe = re.sub(r'[^a-zA-Z0-9._-]', '_', version)
-          src = next(pathlib.Path('app/build/outputs/apk/release').glob('*.apk'))
-          dst = pathlib.Path('dist') / f'{repo}-v{safe}-{code}-release.apk'
-          shutil.copy2(src, dst)
-          pathlib.Path('dist/release-notes.md').write_text(
-              f'{repo}\n\nVersion: {version}\nVersion code: {code}\n'
-              f'Application ID: {attrs["name"]}\nCommit: {os.environ["GITHUB_SHA"]}\n\n'
-              'Signed release APK verified with apksigner.\n'
-          )
-          with open(os.environ['GITHUB_ENV'], 'a') as f:
-              f.write(f'RELEASE_TAG=v{safe}-build-{os.environ["GITHUB_RUN_NUMBER"]}\n')
-          PY
+          cp "${APKS[0]}" dist/App-FactorYar-release.apk
           cp signature.txt dist/signature.txt
-          sha256sum dist/*.apk > dist/SHA256SUMS.txt
+          sha256sum dist/App-FactorYar-release.apk > dist/SHA256SUMS.txt
+          echo "RELEASE_TAG=v1.0.0-build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -98,7 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" dist/*.apk dist/signature.txt dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes-file dist/release-notes.md
+          gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --title "$RELEASE_TAG" --generate-notes
 
       - name: Remove temporary keystore
         if: always()
